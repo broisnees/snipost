@@ -295,10 +295,44 @@ private struct RecordingPane: View {
         Form {
             Section {
                 Toggle("Copy recording to clipboard when it stops", isOn: $prefs.autoCopyRecordings)
-                Toggle("Highlight mouse clicks", isOn: $prefs.recordCursorClicks)
                 Toggle("Record microphone", isOn: $prefs.recordMicrophone)
             } footer: {
-                Footnote("Click highlights and microphone need macOS 15. Click the timer in the menu bar to stop.")
+                Footnote("Microphone needs macOS 15. Click the timer in the menu bar to stop.")
+            }
+
+            Section {
+                Toggle("Show click ripples", isOn: $prefs.recordCursorClicks)
+                Toggle("Highlight cursor", isOn: $prefs.recordCursorHalo)
+                LabeledContent("Effect color") {
+                    HStack(spacing: 8) {
+                        ForEach(ClickEffectColor.allCases) { option in
+                            let rgb = option.rgb
+                            Button {
+                                prefs.clickEffectColor = option
+                            } label: {
+                                Circle()
+                                    .fill(Color(red: rgb.r, green: rgb.g, blue: rgb.b))
+                                    .overlay(Circle().strokeBorder(.black.opacity(0.15)))
+                                    .frame(width: 16, height: 16)
+                                    .padding(3)
+                                    .overlay(
+                                        Circle().strokeBorder(Color.accentColor, lineWidth: 2)
+                                            .opacity(prefs.clickEffectColor == option ? 1 : 0)
+                                    )
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .help(option.label)
+                            .accessibilityLabel(option.label)
+                            .accessibilityAddTraits(prefs.clickEffectColor == option ? .isSelected : [])
+                        }
+                    }
+                }
+                .disabled(!prefs.recordCursorClicks && !prefs.recordCursorHalo)
+            } header: {
+                Text("Cursor")
+            } footer: {
+                Footnote("Clicks ripple where they land, a dot follows held drags, and right-clicks ring twice. Effects are baked into the video.")
             }
 
             Section("Saved to") {
