@@ -1,5 +1,7 @@
 import AVFoundation
 import AppKit
+import CoreImage
+import Metal
 import ScreenCaptureKit
 
 /// Records one screen region to an H.264 .mp4 with ScreenCaptureKit +
@@ -12,11 +14,30 @@ final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private var stream: SCStream?
     private let writer: AVAssetWriter
     private let videoInput: AVAssetWriterInput
+    private let adaptor: AVAssetWriterInputPixelBufferAdaptor
     private var audioInput: AVAssetWriterInput?
-    private var sessionStarted = false // touched only on `queue`
+    private let effects: CursorEffects?
 
-    init(region: CaptureService.PickedRegion, outputURL: URL, showClicks: Bool, microphone: Bool) async throws {
+    // Touched only on `queue`.
+    private var sessionStarted = false
+    private var lastPTS = CMTime.invalid
+    private var lastSourceBuffer: CVPixelBuffer?
+    private var lastSourceArrival: Double = 0
+    private var idleTimer: DispatchSourceTimer?
+    private lazy var ciContext: CIContext = {
+        // No color management: frames pass through in the display's own space.
+        let options: [CIContextOption: Any] = [
+            .workingColorSpace: NSNull(), .outputColorSpace: NSNull(), .cacheIntermediates: false,
+        ]
+        if let device = MTLCreateSystemDefaultDevice() {
+            return CIContext(mtlDevice: device, options: options)
+        }
+        return CIContext(options: options)
+    }()
+
+    init(region: CaptureService.PickedRegion, outputURL: URL, effects: CursorEffects?, microphone: Bool) async throws {
         self.outputURL = outputURL
+        self.effects = effects
 
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         let ownApps = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
@@ -37,7 +58,7 @@ final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         config.showsCursor = true
         config.queueDepth = 6
         if #available(macOS 15.0, *) {
-            config.showMouseClicks = showClicks
+            config.showMouseClicks = false // CursorEffects draws richer ones
             config.captureMicrophone = microphone
         }
 
@@ -55,6 +76,12 @@ final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         ])
         videoInput.expectsMediaDataInRealTime = true
         writer.add(videoInput)
+        adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: videoInput, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: width,
+            kCVPixelBufferHeightKey as String: height,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
+        ])
 
         super.init()
 
@@ -82,15 +109,24 @@ final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             throw writer.error ?? CaptureService.CaptureUnavailable()
         }
         try await stream?.startCapture()
+        if effects != nil {
+            queue.async { self.startIdleTimer() }
+        }
     }
 
     /// Stops capture and finalizes the file. Returns nil if no frame arrived.
     func stop() async -> URL? {
         try? await stream?.stopCapture()
         stream = nil
-        let endTime = CMClockGetTime(CMClockGetHostTimeClock())
-        let started: Bool = await withCheckedContinuation { continuation in
-            queue.async { continuation.resume(returning: self.sessionStarted) }
+        let (started, lastPTS): (Bool, CMTime) = await withCheckedContinuation { continuation in
+            queue.async {
+                self.stopIdleTimer()
+                continuation.resume(returning: (self.sessionStarted, self.lastPTS))
+            }
+        }
+        var endTime = CMClockGetTime(CMClockGetHostTimeClock())
+        if lastPTS.isValid, endTime <= lastPTS {
+            endTime = lastPTS + CMTime(value: 1, timescale: 600)
         }
         guard started else {
             writer.cancelWriting()
@@ -108,6 +144,12 @@ final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     func cancel() async {
         try? await stream?.stopCapture()
         stream = nil
+        await withCheckedContinuation { continuation in
+            queue.async {
+                self.stopIdleTimer()
+                continuation.resume()
+            }
+        }
         writer.cancelWriting()
         try? FileManager.default.removeItem(at: outputURL)
     }
@@ -124,14 +166,11 @@ final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                   let rawStatus = attachments.first?[.status] as? Int,
                   SCFrameStatus(rawValue: rawStatus) == .complete
             else { return }
+            guard let pixelBuffer = sampleBuffer.imageBuffer else { return }
 
-            if !sessionStarted {
-                writer.startSession(atSourceTime: sampleBuffer.presentationTimeStamp)
-                sessionStarted = true
-            }
-            if videoInput.isReadyForMoreMediaData {
-                videoInput.append(sampleBuffer)
-            }
+            lastSourceBuffer = pixelBuffer
+            lastSourceArrival = CACurrentMediaTime()
+            appendFrame(pixelBuffer, at: sampleBuffer.presentationTimeStamp)
             return
         }
 
@@ -139,6 +178,64 @@ final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
            sessionStarted, let audioInput, audioInput.isReadyForMoreMediaData {
             audioInput.append(sampleBuffer)
         }
+    }
+
+    // MARK: Frames (on `queue`)
+
+    /// Appends one frame, with cursor effects composited on top when any are
+    /// visible. Timestamps are kept strictly increasing, since synthesized
+    /// idle frames can run ahead of a capture still in flight.
+    private func appendFrame(_ source: CVPixelBuffer, at pts: CMTime) {
+        var time = pts
+        if lastPTS.isValid, time <= lastPTS {
+            time = lastPTS + CMTime(value: 1, timescale: 600)
+        }
+        if !sessionStarted {
+            writer.startSession(atSourceTime: time)
+            sessionStarted = true
+        }
+        guard videoInput.isReadyForMoreMediaData else { return }
+
+        var output = source
+        if let overlay = effects?.overlay(at: time.seconds), let pool = adaptor.pixelBufferPool {
+            var target: CVPixelBuffer?
+            if CVPixelBufferPoolCreatePixelBuffer(nil, pool, &target) == kCVReturnSuccess, let target {
+                let frame = CIImage(cvPixelBuffer: source, options: [.colorSpace: NSNull()])
+                ciContext.render(overlay.composited(over: frame).cropped(to: frame.extent), to: target)
+                CVBufferPropagateAttachments(source, target)
+                output = target
+            }
+        }
+        if adaptor.append(output, withPresentationTime: time) {
+            lastPTS = time
+        }
+    }
+
+    /// ScreenCaptureKit sends nothing while the screen is still, so a click on
+    /// an idle screen would freeze mid-ripple. While effects animate, re-emit
+    /// the last captured frame at 60 fps.
+    private func startIdleTimer() {
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now(), repeating: 1.0 / 60, leeway: .milliseconds(2))
+        timer.setEventHandler { [weak self] in self?.idleTick() }
+        timer.resume()
+        idleTimer = timer
+    }
+
+    private func stopIdleTimer() {
+        idleTimer?.cancel()
+        idleTimer = nil
+        lastSourceBuffer = nil
+    }
+
+    private func idleTick() {
+        guard let effects, let source = lastSourceBuffer, sessionStarted, writer.status == .writing else { return }
+        let now = CMClockGetTime(CMClockGetHostTimeClock())
+        guard CACurrentMediaTime() - lastSourceArrival > 0.025,
+              !lastPTS.isValid || (now - lastPTS).seconds >= 0.9 / 60,
+              effects.needsFrames(at: now.seconds)
+        else { return }
+        appendFrame(source, at: now)
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -158,6 +255,7 @@ final class RecordingController: ObservableObject {
     var onFinished: ((URL) -> Void)?
 
     private var recorder: ScreenRecorder?
+    private var effects: CursorEffects?
     private var chrome: RegionChrome?
 
     static var recordingsDirectory: URL {
@@ -186,14 +284,24 @@ final class RecordingController: ObservableObject {
         let url = Self.recordingsDirectory
             .appendingPathComponent("Snipost Recording \(formatter.string(from: Date())).mp4")
         let prefs = Preferences.shared
+        let effects = CursorEffects(
+            region: region.globalRect,
+            scale: region.pointPixelScale,
+            options: .init(clicks: prefs.recordCursorClicks, halo: prefs.recordCursorHalo,
+                           color: prefs.clickEffectColor)
+        )
         do {
             let recorder = try await ScreenRecorder(
                 region: region,
                 outputURL: url,
-                showClicks: prefs.recordCursorClicks,
+                effects: effects.isEnabled ? effects : nil,
                 microphone: prefs.recordMicrophone
             )
             self.recorder = recorder
+            if effects.isEnabled {
+                effects.startMonitoring()
+                self.effects = effects
+            }
             chrome = RegionChrome(region: region.globalRect, tint: .systemRed, dashed: false) { [weak self] in
                 RecordingHUD(
                     controller: RecordingController.shared,
@@ -207,6 +315,7 @@ final class RecordingController: ObservableObject {
             chrome?.close()
             chrome = nil
             recorder = nil
+            stopEffects()
             Toast.show("Recording failed: \(error.localizedDescription)")
         }
     }
@@ -217,6 +326,7 @@ final class RecordingController: ObservableObject {
         startedAt = nil
         chrome?.close()
         chrome = nil
+        stopEffects()
         Task { @MainActor in
             if let url = await recorder.stop() {
                 onFinished?(url)
@@ -232,7 +342,13 @@ final class RecordingController: ObservableObject {
         startedAt = nil
         chrome?.close()
         chrome = nil
+        stopEffects()
         Task { await recorder.cancel() }
         Toast.show("Recording discarded")
+    }
+
+    private func stopEffects() {
+        effects?.stopMonitoring()
+        effects = nil
     }
 }

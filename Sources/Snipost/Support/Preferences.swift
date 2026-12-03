@@ -109,6 +109,12 @@ final class Preferences: ObservableObject {
     @Published var recordCursorClicks: Bool {
         didSet { defaults.set(recordCursorClicks, forKey: "recordCursorClicks") }
     }
+    @Published var recordCursorHalo: Bool {
+        didSet { defaults.set(recordCursorHalo, forKey: "recordCursorHalo") }
+    }
+    @Published var clickEffectColor: ClickEffectColor {
+        didSet { defaults.set(clickEffectColor.rawValue, forKey: "clickEffectColor") }
+    }
     /// Which installed agent (or the API) powers Watch with AI.
     @Published var watchAgent: WatchAgent {
         didSet { defaults.set(watchAgent.rawValue, forKey: "watchAgent") }
@@ -182,6 +188,8 @@ final class Preferences: ObservableObject {
         watchInterval = defaults.object(forKey: "watchInterval") as? Double ?? 5
         captureDelay = defaults.integer(forKey: "captureDelay")
         recordCursorClicks = defaults.object(forKey: "recordCursorClicks") as? Bool ?? true
+        recordCursorHalo = defaults.bool(forKey: "recordCursorHalo")
+        clickEffectColor = defaults.string(forKey: "clickEffectColor").flatMap(ClickEffectColor.init(rawValue:)) ?? .blue
         recordMicrophone = defaults.bool(forKey: "recordMicrophone")
         autoCopyRecordings = defaults.object(forKey: "autoCopyRecordings") as? Bool ?? true
         // Resolved against installed agents when a watch starts — probing the
